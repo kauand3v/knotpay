@@ -1,0 +1,30 @@
+name: settlement-engine
+
+on:
+  push:
+    paths:
+      - "2-settlement-engine/**"
+      - ".github/workflows/settlement-engine.yml"
+  pull_request:
+    paths:
+      - "2-settlement-engine/**"
+      - ".github/workflows/settlement-engine.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: 2-settlement-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      # Unit tests plus PostgreSQL 16 integration tests (Testcontainers uses the runner's Docker).
+      - run: ./mvnw -B test

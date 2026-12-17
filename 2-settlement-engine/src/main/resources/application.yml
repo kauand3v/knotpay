@@ -1,0 +1,40 @@
+# KnotPay settlement engine (simulated). All values can be overridden by environment variables;
+# see ../../../../.env.example. Defaults below are for local development only.
+spring:
+  application:
+    name: knotpay-settlement-engine
+  datasource:
+    # Runtime role: least privilege, cannot alter schema, update history, or delete rows.
+    url: ${KNOTPAY_DB_URL:jdbc:postgresql://127.0.0.1:5432/knotpay?currentSchema=knotpay}
+    username: ${KNOTPAY_APP_DB_USER:knotpay_app}
+    password: ${KNOTPAY_APP_DB_PASSWORD}
+  flyway:
+    # Migrations run with a separate, schema-owning role.
+    url: ${KNOTPAY_DB_URL:jdbc:postgresql://127.0.0.1:5432/knotpay?currentSchema=knotpay}
+    user: ${KNOTPAY_MIGRATOR_DB_USER:knotpay_migrator}
+    password: ${KNOTPAY_MIGRATOR_DB_PASSWORD}
+    schemas: knotpay
+    default-schema: knotpay
+    create-schemas: false
+    placeholders:
+      app_role: ${KNOTPAY_APP_DB_USER:knotpay_app}
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+      accept-float-as-int: false
+  mvc:
+    problemdetails:
+      enabled: true
+
+knotpay:
+  reconciliation:
+    processing-stale-after: 30s
+    batch-size: 100
+    sweep-enabled: ${KNOTPAY_RECONCILIATION_SWEEP_ENABLED:true}
+    sweep-interval: 15s
+
+server:
+  port: ${KNOTPAY_HTTP_PORT:8080}
+  error:
+    include-message: never
+    include-stacktrace: never

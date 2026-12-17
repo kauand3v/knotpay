@@ -22,7 +22,7 @@
 
 > KnotPay explores how independently developed services can exchange validated business events and process simulated financial operations safely under retries, concurrency, and partial failure.
 
-**Project status:** Research prototype / architectural work in progress. The repository contains several component workspaces, but this README does not claim that the complete target architecture is implemented or production-ready. See [Implementation Status](#implementation-status) before assuming that a component or command is available.
+**Project status:** Research prototype. Milestone 1 is implemented: a Java 21 / Spring Boot settlement engine with a PostgreSQL 16 schema, a simulated transaction state machine, database-enforced idempotency, an append-only state history and minimal reconciliation, covered by unit and PostgreSQL integration tests. Every other component in the repository is still empty scaffolding. Nothing here processes real payments. See [Implementation Status](#13-implementation-status).
 
 ---
 
@@ -237,9 +237,7 @@ Likewise, Laravel should not sit in the critical transaction path by default. It
 
 ## 7. Transaction Processing Model
 
-The settlement service is intended to model a simulated transaction as an explicit finite-state machine (FSM).
-
-An illustrative state model is:
+The settlement engine (`2-settlement-engine/`) implements a simulated transaction as an explicit finite-state machine. The rules live in one domain class, `TransactionStateMachine`, and are mirrored in the `allowed_transition` table so that PostgreSQL enforces them too. A test checks that the two tables are identical.
 
 ```mermaid
 stateDiagram-v2
@@ -251,29 +249,56 @@ stateDiagram-v2
     ACCEPTED --> PROCESSING
     PROCESSING --> SETTLED
     PROCESSING --> FAILED
-    FAILED --> RECONCILIATION_REQUIRED
+    PROCESSING --> RECONCILIATION_REQUIRED
     RECONCILIATION_REQUIRED --> SETTLED
     RECONCILIATION_REQUIRED --> FAILED
     SETTLED --> [*]
     REJECTED --> [*]
+    FAILED --> [*]
 ```
 
-This is a proposed model. The final states and allowed transitions must be defined by the settlement implementation and enforced in code and storage.
+| From | Allowed targets | Meaning |
+|---|---|---|
+| `RECEIVED` | `VALIDATED`, `REJECTED` | Persisted under its idempotency key; policy checks run next |
+| `VALIDATED` | `ACCEPTED`, `REJECTED` | Policy passed |
+| `ACCEPTED` | `PROCESSING` | Admitted for simulated settlement |
+| `PROCESSING` | `SETTLED`, `FAILED`, `RECONCILIATION_REQUIRED` | Simulation id assigned; simulator called |
+| `RECONCILIATION_REQUIRED` | `SETTLED`, `FAILED` | Outcome unknown; only reconciliation may resolve it |
+| `SETTLED`, `REJECTED`, `FAILED` | none (terminal) | Can never change again |
 
-### Transaction invariants to test
+**Change from the earlier proposal:** the earlier diagram had `FAILED -> RECONCILIATION_REQUIRED` and no `PROCESSING -> RECONCILIATION_REQUIRED`. The implementation reverses this. `FAILED` now means "definitively not executed" and is terminal, and an unknown outcome goes straight from `PROCESSING` to `RECONCILIATION_REQUIRED`. This keeps a failed operation distinguishable from one whose outcome is unknown.
 
-- A transaction identifier refers to one logical operation.
-- A settled operation cannot be settled a second time.
-- A rejected operation cannot transition directly to `SETTLED`.
-- A state transition must be validated against the current persisted state.
-- Concurrent attempts must not violate uniqueness or ledger invariants.
-- A failed operation must remain distinguishable from an operation whose outcome is unknown.
+### Invariants and where they are enforced
 
-The project should keep a clear distinction between a local database transaction and a workflow that spans services.
+| Invariant | Application | Database |
+|---|---|---|
+| Only allowed transitions | `TransactionStateMachine.requireTransition` | `BEFORE UPDATE` trigger and history FK to `allowed_transition` |
+| A transaction settles at most once | state check under row lock | partial unique index on history (`to_state = 'SETTLED'`), terminal states have no exits |
+| Rejected never settles | state machine | trigger refuses `REJECTED -> SETTLED` |
+| State and history agree | each transition writes both in one DB transaction | deferred constraint triggers reject any commit where they disagree |
+| History is append-only | no update code exists | no `UPDATE`/`DELETE` grant for the runtime role, plus a trigger that blocks even the owner |
+| Business fields are immutable | no update code exists | column-level `UPDATE` grant, plus trigger |
+| One key, one transaction | `INSERT ... ON CONFLICT DO NOTHING` | `UNIQUE (idempotency_key)` |
+| One simulated settlement per transaction | simulator is idempotent per simulation id | `UNIQUE (transaction_id)` on `simulator_settlement` |
+| Every row is simulated | always written as `true` | `CHECK (simulated)` |
 
----
+The project keeps a clear distinction between a local database transaction and a workflow that spans services. The state history is an audit trail of transitions. It is **not** a double-entry accounting ledger.
 
 ## 8. Consistency, Idempotency, and Delivery
+
+### What milestone 1 implements
+
+- **Idempotency key per submission.** `POST /api/v1/simulated-transactions` requires an `Idempotency-Key` header (8 to 128 visible ASCII characters). The key is stored on the transaction row under a unique constraint, together with a deterministic SHA-256 fingerprint of the payload.
+- **Replay.** Same key and same payload returns the same transaction (`200`, `Idempotent-Replayed: true`) and creates nothing. The response shows the transaction's current persisted state.
+- **Conflict.** Same key with a different payload returns `409` and changes nothing.
+- **Concurrency.** Concurrent first requests race on `INSERT ... ON CONFLICT DO NOTHING`. PostgreSQL makes the losers wait for the winner's commit, then they read its row. State changes lock the row with `SELECT ... FOR UPDATE` and also use a version compare-and-set.
+- **Transaction boundaries.** Intake (RECEIVED through PROCESSING, or REJECTED) is one database transaction, so any failure rolls everything back and frees the key. The simulator is called with no database transaction open. The outcome is recorded in a second database transaction.
+- **Unknown outcomes.** Any exception from the simulator call leads to `RECONCILIATION_REQUIRED`, never to an assumed success.
+- **Reconciliation.** `POST /api/v1/simulated-transactions/{id}/reconcile`, plus an optional scheduled sweep. For `RECONCILIATION_REQUIRED` the engine asks the simulator to resolve the simulation id: a recorded outcome is applied, and if there is none the simulator records `VOIDED` so a late settle call can never execute (fencing). A `PROCESSING` transaction older than `processing-stale-after` gets a read-only lookup; if the simulator has no record it moves to `RECONCILIATION_REQUIRED` rather than being guessed.
+- **Retry after a final outcome.** An idempotency key is bound to exactly one transaction, permanently. Repeating a key whose transaction ended `FAILED` or `REJECTED` returns that same final result and never starts a new settlement attempt. To try again, a client must send a new request with a new key, which creates a new, independent transaction. The engine never retries a `FAILED` settlement on its own. ("Retry" inside the engine means only redelivery of the same attempt, which is idempotent, and reconciliation of an unknown outcome.)
+- **Not yet implemented:** the outbox, inbox, broker, retries with backoff and dead letters described below. They remain planned for Phase 2.
+
+### Target design
 
 A database transaction can provide atomicity within one database boundary. It does not make an entire workflow across a broker, several services, and external systems one global ACID transaction.
 
@@ -424,54 +449,54 @@ A failure in an analysis or monitoring component must not silently authorize a f
 
 ## 12. Repository Layout
 
-The following top-level directories are visible in the repository. Their internal implementation and readiness must be evaluated separately.
-
 ```text
-KnotPay/
-├── .docker/                  # Container-related workspace
-├── 1-ingestion-stream/       # Ingestion pipeline workspace
-├── 2-settlement-engine/      # Settlement engine workspace
-├── core-mojo/                # Experimental Mojo workspace
-├── dashboard/               # Dashboard workspace
-├── engine-ruby/              # Ruby strategy / rules workspace
-├── scraper-python/           # Python scraping workspace
-├── scripts/
-│   └── go-stress-test/       # Go concurrency / stress-test workspace
-├── .gitignore
-├── docker-compose.yml        # Currently empty; not a runnable stack definition
-└── README.md
+knotpay/
+├── 2-settlement-engine/          # IMPLEMENTED (milestone 1): Java 21 / Spring Boot settlement engine
+│   ├── pom.xml, mvnw             # Maven build (wrapper pins Maven 3.9.11)
+│   ├── db/bootstrap/             # One-time role and schema bootstrap (also used by Docker and tests)
+│   ├── src/main/java/knotpay/settlement/
+│   │   ├── domain/               # State machine, validation, fingerprint, policy (no DB or HTTP code)
+│   │   ├── application/          # Settlement service, reconciliation, fault-injection hook
+│   │   ├── persistence/          # JDBC repository (bind parameters only)
+│   │   ├── simulation/           # Deterministic settlement simulator (no real provider)
+│   │   └── api/                  # HTTP API
+│   ├── src/main/resources/db/migration/   # Flyway migrations (V1)
+│   ├── src/test/java/            # Unit tests and PostgreSQL integration tests
+│   ├── src/main/java/{broker,repository,state}/  # Empty legacy placeholders, superseded, not used
+│   └── schema-postgres/init.sql  # Empty legacy placeholder, superseded by Flyway
+├── docker-compose.yml            # PostgreSQL 16 for local development
+├── .env.example                  # Placeholder settings; copy to .env (ignored)
+├── .github/workflows/            # CI: build and test the settlement engine
+├── .docker/                      # Empty scaffolding
+├── 1-ingestion-stream/           # Empty scaffolding (Laravel, Ruby, Python)
+├── core-mojo/                    # Empty scaffolding (research only)
+├── dashboard/                    # Empty scaffolding
+├── engine-ruby/                  # Empty scaffolding, duplicates 1-ingestion-stream/engine-ruby
+├── scraper-python/               # Empty scaffolding, duplicates 1-ingestion-stream/scraper-python
+└── scripts/go-stress-test/       # Empty scaffolding
 ```
 
-The repository also contains similarly named ingestion-related workspaces. Before consolidating or moving code, compare their contents and histories to identify the canonical implementation. Do not delete a directory solely because its name overlaps another directory.
-
----
+The empty directories are kept as they are. `engine-ruby/` and `scraper-python/` duplicate the folders under `1-ingestion-stream/`, and some names (`concorrente_spider.py`, `thresholds.yml`) come from the earlier FluxoScrape price-monitoring concept on the `kauandias747474-hue-patch-1` branch, not from the current KnotPay design. A cleanup is proposed but not done.
 
 ## 13. Implementation Status
 
-KnotPay is an evolving prototype. The presence of a directory or a technology name in a design document does not prove that a runnable service exists.
+Labels: **Implemented** means code exists and its behavior is exercised by repeatable tests. **Empty scaffolding** means files exist but are empty or contain only a blank line.
 
-Based on the publicly visible repository root during this review:
-
-| Area | Repository evidence | Status statement |
+| Area | Status | Evidence |
 |---|---|---|
-| Ingestion | `scraper-python/` and `1-ingestion-stream/` directories exist | Implementation needs code-level verification |
-| Settlement | `2-settlement-engine/` directory exists | Implementation needs code-level verification |
-| Ruby strategy | `engine-ruby/` directory exists | Implementation needs code-level verification |
-| Mojo experiment | `core-mojo/` directory exists | Research workspace; implementation needs verification |
-| Dashboard | `dashboard/` directory exists | Implementation needs code-level verification |
-| Go stress tests | `scripts/go-stress-test/` directory exists | Test workspace; execution needs verification |
-| Container orchestration | Root `docker-compose.yml` is empty | No root-level Compose stack is currently documented as runnable |
+| Settlement state machine | Implemented | `TransactionStateMachine`, 71 unit tests covering every state pair |
+| PostgreSQL schema and migrations | Implemented | Flyway `V1__simulated_settlement_core.sql`; schema invariant tests |
+| Simulated settlement | Implemented | `DeterministicSettlementSimulator`; outcome chosen by the amount's last two digits |
+| Idempotency and concurrency | Implemented | Unique key plus fingerprint; concurrent tests with 16 and 24 threads |
+| Append-only state history | Implemented | Grants plus triggers; tests as runtime role and as schema owner |
+| Minimal reconciliation | Implemented | Manual endpoint and scheduled sweep; lost-response and timeout tests |
+| HTTP API | Implemented | MockMvc tests and a manual run against PostgreSQL 16 |
+| Local PostgreSQL via Docker Compose | Written, not yet run | `docker compose config` validates; no Docker daemon in the build environment |
+| CI workflow | Written, not yet run | `.github/workflows/settlement-engine.yml` |
+| Transactional outbox, consumer inbox, broker, retries, dead letters | Planned (Phase 2) | Not implemented |
+| Python ingestion, Ruby rules, Laravel, Vue dashboard, Go stress tests, Mojo | Empty scaffolding | All files empty |
 
-No benchmark, test-coverage percentage, end-to-end transaction guarantee, or production-readiness claim is made here.
-
-Update this section only after checking the actual source, dependencies, entry points, and repeatable test results. Use these labels consistently:
-
-- **Implemented:** code exists and the stated behavior has been exercised by a repeatable test.
-- **In Progress:** implementation exists but is incomplete or not yet fully validated.
-- **Planned:** approved work that has not been implemented.
-- **Research:** an exploratory direction without a committed implementation contract.
-
----
+No benchmark, coverage percentage or production-readiness claim is made.
 
 ## 14. Technical Stack
 
@@ -501,7 +526,7 @@ The project should minimize required dependencies for the first working end-to-e
 
 The roadmap prioritizes a small, demonstrable transaction path before expanding the number of runtimes.
 
-### Phase 1 — Transaction Processing Core
+### Phase 1 — Transaction Processing Core (done in milestone 1)
 
 - Define the transaction data model.
 - Implement the settlement state machine.
@@ -553,29 +578,63 @@ The roadmap prioritizes a small, demonstrable transaction path before expanding 
 
 ## 16. Building, Running, and Testing
 
-A verified, one-command development environment is not currently documented in this repository. The root `docker-compose.yml` is empty, so `docker compose up` must not be treated as a supported startup procedure.
+Everything below concerns the settlement engine, the only runnable component.
 
-Build and test instructions should be added per component only after verifying:
+### Requirements
 
-1. The required runtime and version.
-2. The dependency installation command.
-3. The actual application entry point.
-4. Required environment variables.
-5. Database and broker initialization steps.
-6. The test command and expected result.
+- Java 21 (the Maven wrapper downloads Maven 3.9.11)
+- PostgreSQL 16, either through Docker Compose or an existing server
+- Docker, if you want Testcontainers to provide the test database automatically
 
-Until these steps are verified, no universal install command is advertised here.
+### Run the tests
 
-### Minimum validation expected for the first milestone
+```bash
+cd 2-settlement-engine
+./mvnw test                               # unit tests + PostgreSQL integration tests
+./mvnw test -DexcludedGroups=postgres     # unit tests only, no database needed
+```
 
-- The settlement service starts locally.
-- Database migrations or schema setup complete successfully.
-- A simulated transaction can be created and read back.
-- Invalid state transitions are rejected.
-- A repeated request with the same idempotency key does not create a second effect.
-- Tests run from a documented command and produce reproducible results.
+Integration tests need a real PostgreSQL 16. With Docker running, Testcontainers starts `postgres:16-alpine`. Without Docker, point them at a **throwaway** server with a superuser connection:
 
----
+```bash
+export KNOTPAY_TEST_DB_URL=jdbc:postgresql://127.0.0.1:5432/postgres
+export KNOTPAY_TEST_DB_USER=postgres
+export KNOTPAY_TEST_DB_PASSWORD=...
+./mvnw test
+```
+
+Each run creates a fresh `knotpay_it_<random>` database, applies the same bootstrap and migrations as a local run, and drops it at the end. If neither Docker nor `KNOTPAY_TEST_DB_URL` is available, the integration tests fail with an explanation instead of being skipped silently.
+
+### Run the engine locally
+
+```bash
+cp .env.example .env              # edit the passwords
+docker compose up -d              # PostgreSQL 16 with roles and schema bootstrapped
+cd 2-settlement-engine
+set -a; . ../.env; set +a
+./mvnw spring-boot:run            # Flyway migrates as knotpay_migrator, the app runs as knotpay_app
+```
+
+Without Docker, run `db/bootstrap/01-roles-and-schema.sql` once as a superuser in an empty `knotpay` database, set the two role passwords, and start the engine with the same environment variables.
+
+### Try it
+
+```bash
+curl -i -X POST localhost:8080/api/v1/simulated-transactions \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-key-0001' \
+  -d '{"payerRef":"acct_demo_a","payeeRef":"acct_demo_b","amountMinor":1999,"currency":"BRL"}'
+```
+
+Repeat the same request to see `Idempotent-Replayed: true`; change the amount with the same key to see `409`. The simulator picks the outcome from the last two digits of `amountMinor`:
+
+| Last two digits | Simulated scenario | Engine result |
+|---|---|---|
+| `13` | Decline | `FAILED` |
+| `77` | Executed, but the response is lost | `RECONCILIATION_REQUIRED`, then `SETTLED` after reconciliation |
+| `78` | Timeout before execution | `RECONCILIATION_REQUIRED`, then `FAILED` (voided) after reconciliation |
+| anything else | Executed | `SETTLED` |
+
+Supported currencies are `BRL`, `USD` and `EUR`. Amounts above 1,000,000.00, unsupported currencies and identical payer and payee are persisted as `REJECTED`. Malformed input returns `400` and is never persisted.
 
 ## 17. Non-Goals and Current Limitations
 
@@ -590,6 +649,14 @@ KnotPay does not currently claim to provide:
 - An AI system that autonomously generates production security filters.
 - Production-grade financial, regulatory, or compliance certification.
 - Benchmark throughput or latency without published measurements.
+
+Current limitations of the milestone 1 engine:
+
+- Replays return the transaction's current state rather than a stored snapshot of the first response.
+- A transaction stuck in `PROCESSING` is not re-driven automatically on replay; reconciliation handles it.
+- The simulator shares the engine's database (in its own table and its own statements), which is a simplification of a real external system.
+- No authentication or rate limiting on the HTTP API; it is meant for local use only.
+- No outbox, broker, retry policy, metrics or load tests yet.
 
 These boundaries are intentional. The project prioritizes correctness, reproducibility, and engineering evidence over broad claims.
 
