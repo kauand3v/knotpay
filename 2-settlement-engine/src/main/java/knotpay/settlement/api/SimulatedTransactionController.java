@@ -6,6 +6,7 @@ import java.util.UUID;
 import knotpay.settlement.application.ReconciliationResult;
 import knotpay.settlement.application.SettlementService;
 import knotpay.settlement.application.SubmissionResult;
+import knotpay.settlement.application.TransactionWithHistory;
 import knotpay.settlement.domain.InvalidRequestException;
 import knotpay.settlement.domain.SubmitTransactionCommand;
 import org.springframework.http.ResponseEntity;
@@ -55,14 +56,17 @@ public class SimulatedTransactionController {
 
     @GetMapping("/{id}")
     public TransactionResponse get(@PathVariable UUID id) {
-        return TransactionResponse.of(service.get(id), service.history(id));
+        TransactionWithHistory view = service.getWithHistory(id);
+        return TransactionResponse.of(view.transaction(), view.history());
     }
 
     @PostMapping("/{id}/reconcile")
     public ReconciliationResponse reconcile(@PathVariable UUID id) {
         ReconciliationResult result = service.reconcile(id);
+        // Re-read state and history together so they come from one snapshot.
+        TransactionWithHistory view = service.getWithHistory(id);
         return new ReconciliationResponse(result.action().name(),
-                TransactionResponse.of(result.transaction(), service.history(id)));
+                TransactionResponse.of(view.transaction(), view.history()));
     }
 
     private static SubmitTransactionCommand toCommand(SubmitTransactionRequest body) {

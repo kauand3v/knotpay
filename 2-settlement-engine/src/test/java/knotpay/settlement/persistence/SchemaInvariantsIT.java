@@ -176,6 +176,54 @@ class SchemaInvariantsIT extends PostgresIntegrationTest {
     }
 
     @Test
+    void transactionsCannotBeInsertedPastTheInitialState() throws SQLException {
+        UUID id = UUID.randomUUID();
+        try (Connection c = TestDatabase.get().connectAsApp()) {
+            c.setAutoCommit(false);
+            // A fabricated, otherwise self-consistent SETTLED row with a two-entry history.
+            try (PreparedStatement ps = c.prepareStatement("""
+                    INSERT INTO simulated_transaction (id, idempotency_key, request_fingerprint, payer_ref, payee_ref,
+                        amount_minor, currency, status, version, simulation_id)
+                    VALUES (?, ?, ?, 'acct_a', 'acct_b', 100, 'BRL', 'SETTLED', 2, ?)""")) {
+                ps.setObject(1, id);
+                ps.setString(2, newKey());
+                ps.setString(3, "c".repeat(64));
+                ps.setObject(4, UUID.randomUUID());
+                assertThatThrownBy(ps::executeUpdate)
+                        .hasMessageContaining("must start as RECEIVED")
+                        .satisfies(e -> assertThat(sqlState(e)).isEqualTo("23514"));
+            }
+            c.rollback();
+        }
+        assertThat(repository.findById(id)).isEmpty();
+    }
+
+    @Test
+    void historyMustFormAnUnbrokenChain() throws SQLException {
+        TransactionRecord t = service.submit(newKey(), command(5_077)).transaction(); // RECONCILIATION_REQUIRED
+        try (Connection c = TestDatabase.get().connectAsApp()) {
+            c.setAutoCommit(false);
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE simulated_transaction SET status = 'SETTLED', version = version + 1 WHERE id = ?")) {
+                ps.setObject(1, t.id());
+                ps.executeUpdate();
+            }
+            // PROCESSING -> SETTLED is an allowed edge, but the previous entry ended in RECONCILIATION_REQUIRED.
+            try (PreparedStatement ps = c.prepareStatement("""
+                    INSERT INTO transaction_state_history (transaction_id, sequence_no, from_state, to_state, actor)
+                    VALUES (?, ?, 'PROCESSING', 'SETTLED', 'test')""")) {
+                ps.setObject(1, t.id());
+                ps.setInt(2, t.version() + 1);
+                ps.executeUpdate();
+            }
+            assertThatThrownBy(c::commit).hasMessageContaining("broken transition chain");
+        }
+        assertThat(repository.findById(t.id()).orElseThrow().status())
+                .isEqualTo(TransactionState.RECONCILIATION_REQUIRED);
+        assertHistoryConsistent(t.id());
+    }
+
+    @Test
     void versionMustAdvanceByExactlyOnePerTransition() {
         TransactionRecord t = service.submit(newKey(), command(4_077)).transaction();
         assertThatThrownBy(() -> jdbc.update(

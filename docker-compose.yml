@@ -3,8 +3,11 @@
 # runtimes are intentionally not part of this milestone.
 #
 #   cp .env.example .env   # then edit the passwords
-#   docker compose up -d
+#   docker compose up -d --wait   # returns once the healthcheck passes
 #
+# The healthcheck probes TCP on 127.0.0.1: during first-start initialisation the image's
+# temporary server listens on the Unix socket only, so the check stays red until the
+# bootstrap scripts have finished and the real server is up.
 # Bootstrap scripts in 2-settlement-engine/db/bootstrap run once, on first start of an empty volume.
 name: knotpay
 
@@ -23,7 +26,7 @@ services:
       - ./2-settlement-engine/db/bootstrap:/docker-entrypoint-initdb.d:ro
       - knotpay-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d knotpay"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d knotpay"]
       interval: 5s
       timeout: 3s
       retries: 20

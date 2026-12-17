@@ -65,6 +65,7 @@ public class SettlementService {
     private final ReconciliationProperties reconciliation;
     private final SettlementPolicy policy = new SettlementPolicy();
     private final TransactionTemplate tx;
+    private final TransactionTemplate snapshotRead;
 
     public SettlementService(TransactionRepository repository, SettlementSimulator simulator,
                              FaultInjector faults, ReconciliationProperties reconciliation,
@@ -75,6 +76,9 @@ public class SettlementService {
         this.reconciliation = reconciliation;
         this.tx = new TransactionTemplate(transactionManager);
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.snapshotRead = new TransactionTemplate(transactionManager);
+        this.snapshotRead.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        this.snapshotRead.setReadOnly(true);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -269,9 +273,13 @@ public class SettlementService {
         return load(id);
     }
 
-    public List<StateHistoryEntry> history(UUID id) {
-        load(id);
-        return repository.history(id);
+    /**
+     * Reads a transaction and its history from one REPEATABLE READ snapshot, so the returned
+     * state and version always match the returned history even while transitions are committing.
+     */
+    public TransactionWithHistory getWithHistory(UUID id) {
+        return snapshotRead.execute(status ->
+                new TransactionWithHistory(load(id), repository.history(id)));
     }
 
     // -----------------------------------------------------------------------------------------

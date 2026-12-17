@@ -160,6 +160,25 @@ CREATE TRIGGER simulated_transaction_guard_update
     BEFORE UPDATE ON simulated_transaction
     FOR EACH ROW EXECUTE FUNCTION guard_simulated_transaction_update();
 
+-- Guards on INSERT: every transaction is born RECEIVED at version 1, with no simulation or outcome.
+-- Without this, a writer could insert a row directly in a later or terminal state.
+CREATE FUNCTION guard_simulated_transaction_insert() RETURNS trigger
+    LANGUAGE plpgsql AS
+$$
+BEGIN
+    IF NEW.status <> 'RECEIVED' OR NEW.version <> 1
+       OR NEW.simulation_id IS NOT NULL OR NEW.outcome_reason IS NOT NULL THEN
+        RAISE EXCEPTION 'new simulated transactions must start as RECEIVED, version 1, without simulation id or outcome'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER simulated_transaction_guard_insert
+    BEFORE INSERT ON simulated_transaction
+    FOR EACH ROW EXECUTE FUNCTION guard_simulated_transaction_insert();
+
 CREATE FUNCTION reject_simulated_transaction_delete() RETURNS trigger
     LANGUAGE plpgsql AS
 $$
@@ -239,6 +258,19 @@ BEGIN
     SELECT to_state INTO h_last
     FROM transaction_state_history
     WHERE transaction_id = p_transaction_id AND sequence_no = t_version;
+
+    -- Every entry after the first must start where the previous entry ended.
+    IF EXISTS (
+        SELECT 1
+        FROM transaction_state_history cur
+        JOIN transaction_state_history prev
+          ON prev.transaction_id = cur.transaction_id
+         AND prev.sequence_no = cur.sequence_no - 1
+        WHERE cur.transaction_id = p_transaction_id
+          AND cur.from_state IS DISTINCT FROM prev.to_state) THEN
+        RAISE EXCEPTION 'state history of transaction % is inconsistent (broken transition chain)', p_transaction_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
 
     IF h_count <> t_version OR h_max <> t_version OR h_last IS DISTINCT FROM t_status THEN
         RAISE EXCEPTION 'state history of transaction % is inconsistent (status %, version %, history entries %, latest history state %)',

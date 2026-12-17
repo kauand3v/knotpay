@@ -609,7 +609,7 @@ Each run creates a fresh `knotpay_it_<random>` database, applies the same bootst
 
 ```bash
 cp .env.example .env              # edit the passwords
-docker compose up -d              # PostgreSQL 16 with roles and schema bootstrapped
+docker compose up -d --wait       # waits until PostgreSQL 16 is bootstrapped and healthy
 cd 2-settlement-engine
 set -a; . ../.env; set +a
 ./mvnw spring-boot:run            # Flyway migrates as knotpay_migrator, the app runs as knotpay_app

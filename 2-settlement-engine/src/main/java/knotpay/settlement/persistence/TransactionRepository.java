@@ -78,14 +78,18 @@ public class TransactionRepository {
     }
 
     /**
-     * Compare-and-set state update. The {@code version} predicate is a second line of defence in
+     * Compare-and-set state update. {@code updated_at} uses {@code clock_timestamp()}, the time of
+     * the state change itself, not {@code now()}, which is the start of the database transaction
+     * (possibly long before, if the transaction waited on a lock); staleness checks rely on it.
+     *
+     * <p>The {@code version} predicate is a second line of defence in
      * case a caller forgot to lock the row; the database trigger validates the transition itself.
      */
     public void updateState(TransactionRecord current, TransactionState next, UUID simulationId,
                             String outcomeReason) {
         int updated = jdbc.update("""
                         UPDATE simulated_transaction
-                           SET status = ?, version = ?, simulation_id = ?, outcome_reason = ?, updated_at = now()
+                           SET status = ?, version = ?, simulation_id = ?, outcome_reason = ?, updated_at = clock_timestamp()
                          WHERE id = ? AND version = ? AND status = ?""",
                 next.name(), current.version() + 1, simulationId, outcomeReason,
                 current.id(), current.version(), current.status().name());
