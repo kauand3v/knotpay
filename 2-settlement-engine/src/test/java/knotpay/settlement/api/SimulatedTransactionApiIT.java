@@ -83,6 +83,10 @@ class SimulatedTransactionApiIT extends PostgresIntegrationTest {
         mvc.perform(post(BASE).header("Idempotency-Key", key)
                         .contentType(MediaType.APPLICATION_JSON).content(body("10.5")))
                 .andExpect(status().isBadRequest());
+        // Quoted numbers are not coerced into an amount.
+        mvc.perform(post(BASE).header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON).content(body("\"2500\"")))
+                .andExpect(status().isBadRequest());
         // Unknown fields are refused.
         mvc.perform(post(BASE).header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"payerRef\":\"a\",\"payeeRef\":\"b\",\"amountMinor\":1,\"currency\":\"BRL\",\"cardNumber\":\"x\"}"))
