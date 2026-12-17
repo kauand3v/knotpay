@@ -1,1 +1,35 @@
+# KnotPay local infrastructure, milestone 1: PostgreSQL 16 only.
+# The settlement engine runs on the host with Maven (see README). RabbitMQ and the other
+# runtimes are intentionally not part of this milestone.
+#
+#   cp .env.example .env   # then edit the passwords
+#   docker compose up -d --wait   # returns once the healthcheck passes
+#
+# The healthcheck probes TCP on 127.0.0.1: during first-start initialisation the image's
+# temporary server listens on the Unix socket only, so the check stays red until the
+# bootstrap scripts have finished and the real server is up.
+# Bootstrap scripts in 2-settlement-engine/db/bootstrap run once, on first start of an empty volume.
+name: knotpay
 
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: knotpay
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-knotpay_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?copy .env.example to .env and set POSTGRES_SUPERUSER_PASSWORD}
+      KNOTPAY_MIGRATOR_DB_PASSWORD: ${KNOTPAY_MIGRATOR_DB_PASSWORD:?set KNOTPAY_MIGRATOR_DB_PASSWORD in .env}
+      KNOTPAY_APP_DB_PASSWORD: ${KNOTPAY_APP_DB_PASSWORD:?set KNOTPAY_APP_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${KNOTPAY_DB_PORT:-5432}:5432"
+    volumes:
+      - ./2-settlement-engine/db/bootstrap:/docker-entrypoint-initdb.d:ro
+      - knotpay-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d knotpay"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  knotpay-pgdata:

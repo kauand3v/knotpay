@@ -1,0 +1,31 @@
+# --- Secrets and local environment ---------------------------------------------------------
+# Real environment files are never committed. Copy .env.example to .env and edit locally.
+.env
+.env.*
+*.env
+!.env.example
+!**/.env.example
+
+# --- Java / Maven ---------------------------------------------------------------------------
+target/
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+
+# --- IDEs and OS ----------------------------------------------------------------------------
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+.DS_Store
+Thumbs.db
+
+# --- Other runtimes (planned workspaces) ----------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+vendor/
