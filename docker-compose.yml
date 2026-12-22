@@ -1,14 +1,11 @@
-# KnotPay local infrastructure, milestone 1: PostgreSQL 16 only.
-# The settlement engine runs on the host with Maven (see README). RabbitMQ and the other
-# runtimes are intentionally not part of this milestone.
+# KnotPay on one machine: PostgreSQL 16 and the settlement engine. Everything is simulated.
 #
-#   cp .env.example .env   # then edit the passwords
-#   docker compose up -d --wait   # returns once the healthcheck passes
+#   cp .env.example .env            # then change the three passwords
+#   docker compose up -d --build --wait
+#   scripts/demo/run-demo.sh
+#   docker compose down             # keeps the data
 #
-# The healthcheck probes TCP on 127.0.0.1: during first-start initialisation the image's
-# temporary server listens on the Unix socket only, so the check stays red until the
-# bootstrap scripts have finished and the real server is up.
-# Bootstrap scripts in 2-settlement-engine/db/bootstrap run once, on first start of an empty volume.
+# Both ports are published on 127.0.0.1 only, because the API has no authentication.
 name: knotpay
 
 services:
@@ -23,13 +20,46 @@ services:
     ports:
       - "127.0.0.1:${KNOTPAY_DB_PORT:-5432}:5432"
     volumes:
+      # Creates the roles and the schema. Runs once, on the first start with an empty volume.
       - ./2-settlement-engine/db/bootstrap:/docker-entrypoint-initdb.d:ro
       - knotpay-pgdata:/var/lib/postgresql/data
     healthcheck:
+      # Over TCP: during initialisation the image's temporary server listens on the Unix socket
+      # only, so this stays red until the bootstrap scripts have finished.
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d knotpay"]
       interval: 5s
       timeout: 3s
       retries: 20
+    restart: unless-stopped
+
+  engine:
+    build: ./2-settlement-engine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KNOTPAY_DB_URL: jdbc:postgresql://postgres:5432/knotpay?currentSchema=knotpay
+      KNOTPAY_MIGRATOR_DB_PASSWORD: ${KNOTPAY_MIGRATOR_DB_PASSWORD:?set KNOTPAY_MIGRATOR_DB_PASSWORD in .env}
+      KNOTPAY_APP_DB_PASSWORD: ${KNOTPAY_APP_DB_PASSWORD:?set KNOTPAY_APP_DB_PASSWORD in .env}
+      KNOTPAY_HTTP_ADDRESS: 0.0.0.0 # inside the container; published on 127.0.0.1 below
+      KNOTPAY_RECONCILIATION_SWEEP_ENABLED: ${KNOTPAY_RECONCILIATION_SWEEP_ENABLED:-true}
+      KNOTPAY_EVENT_DISPATCH_ENABLED: ${KNOTPAY_EVENT_DISPATCH_ENABLED:-true}
+    ports:
+      - "127.0.0.1:${KNOTPAY_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      # Ready means migrated, accepting requests and connected to the database.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/actuator/health/readiness"]
+      interval: 5s
+      timeout: 7s
+      retries: 6
+      start_period: 60s
+      start_interval: 1s
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    restart: unless-stopped
 
 volumes:
   knotpay-pgdata:

@@ -2,20 +2,22 @@ name: settlement-engine
 
 on:
   push:
-    paths:
+    paths: &paths
       - "2-settlement-engine/**"
+      - "docker-compose.yml"
+      - ".env.example"
+      - "scripts/demo/**"
       - ".github/workflows/settlement-engine.yml"
   pull_request:
-    paths:
-      - "2-settlement-engine/**"
-      - ".github/workflows/settlement-engine.yml"
+    paths: *paths
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: 2-settlement-engine
@@ -26,5 +28,14 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
-      # Unit tests plus PostgreSQL 16 integration tests (Testcontainers uses the runner's Docker).
-      - run: ./mvnw -B test
+      # Unit and PostgreSQL 16 integration tests (Testcontainers uses the runner's Docker),
+      # compiler warnings, Checkstyle and SpotBugs.
+      - run: ./mvnw -B verify
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # Builds the image, starts the real Compose setup in a disposable project, runs the demo twice.
+      - run: scripts/demo/compose-e2e.sh
