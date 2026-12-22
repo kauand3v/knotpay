@@ -22,7 +22,13 @@ public class ReconciliationSweeper {
 
     @Scheduled(fixedDelayString = "${knotpay.reconciliation.sweep-interval:15s}")
     public void sweep() {
-        List<ReconciliationResult> results = service.reconcilePending();
+        List<ReconciliationResult> results;
+        try {
+            results = service.reconcilePending();
+        } catch (RuntimeException e) {
+            log.error("reconciliation sweep failed ({})", e.getClass().getSimpleName());
+            return;
+        }
         if (!results.isEmpty()) {
             log.info("reconciliation sweep processed {} transaction(s)", results.size());
         }

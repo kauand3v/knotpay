@@ -1,0 +1,324 @@
+# Written by hand. OpenApiContractIT compares it with the real routes and response types.
+openapi: 3.0.3
+info:
+  title: KnotPay simulated settlement engine
+  version: 1.0.0
+  description: >
+    Simulated payments for studying reliability. No real money, provider, card or account is involved.
+    There is no authentication, so the API must only be reachable from the local machine.
+    Amounts are integers in minor units (1999 is 19.99). The last two digits of an amount select the
+    simulated failure, see the submit operation.
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /api/v1/simulated-transactions:
+    post:
+      summary: Submit a simulated payment
+      description: |
+        Repeating a request with the same key and body returns the same transaction and creates nothing.
+        A key belongs to its first body forever, also after a failure. To try again, use a new key.
+
+        | Amount ends in | Simulated behaviour |
+        |---|---|
+        | 13 | Declined: FAILED |
+        | 77 | Executed, response lost: RECONCILIATION_REQUIRED, later SETTLED |
+        | 78 | Timeout before execution: RECONCILIATION_REQUIRED, later FAILED |
+        | 79 | Settled, but the simulator books one minor unit too much |
+        | 21 | Settled; every event is delivered twice |
+        | 22 | Settled; the final event arrives before the earlier ones |
+        | 23 | Settled; the consumer is unreachable for two attempts |
+        | 24 | Settled; the consumer is unreachable until the dead letters are replayed |
+        | 25 | Settled; the first acknowledgement of each event is lost |
+        | other | Settled |
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: 8 to 128 visible ASCII characters without spaces
+          schema: {type: string, minLength: 8, maxLength: 128, pattern: '^[!-~]{8,128}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SubmitTransactionRequest'}
+            example: {payerRef: acct_demo_a, payeeRef: acct_demo_b, amountMinor: 1999, currency: BRL, reference: order 42}
+      responses:
+        '201':
+          description: Created. The status can be any state, including REJECTED and FAILED.
+          headers:
+            Location: {schema: {type: string}}
+            Idempotent-Replayed: {schema: {type: string, enum: ['false']}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransactionResponse'}}}
+        '200':
+          description: Repeat of an earlier request. Shows the current state of the original transaction.
+          headers:
+            Idempotent-Replayed: {schema: {type: string, enum: ['true']}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransactionResponse'}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '406': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '415': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /api/v1/simulated-transactions/{id}:
+    get:
+      summary: Read a payment with its complete history
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Payment and history from one database snapshot
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransactionResponse'}}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /api/v1/simulated-transactions/{id}/reconcile:
+    post:
+      summary: Try once to establish an unknown outcome
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: What the attempt did, and the payment afterwards
+          content: {application/json: {schema: {$ref: '#/components/schemas/ReconciliationResponse'}}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /api/v1/simulated-transactions/{id}/reconciliation-attempts:
+    get:
+      summary: List all attempts to establish the outcome
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Oldest first
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/ReconciliationAttempt'}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /api/v1/simulated-transactions/{id}/events:
+    get:
+      summary: List the events of a payment with their delivery state
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: In order of sequence number
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/EventDeliveryRecord'}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /api/v1/events/dead-letters:
+    get:
+      summary: List events that could not be delivered
+      responses:
+        '200':
+          description: At most 100, oldest first
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/EventDeliveryRecord'}}
+  /api/v1/events/{eventId}/replay:
+    post:
+      summary: Put a dead letter back in the queue
+      parameters:
+        - {name: eventId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: The event, pending again with a fresh set of attempts
+          content: {application/json: {schema: {$ref: '#/components/schemas/EventDeliveryRecord'}}}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+  /api/v1/consumer/transactions/{id}:
+    get:
+      summary: Read what the simulated receiving system knows about a payment
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: The consumer's view, which lags behind the engine
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransactionView'}}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /api/v1/consumer/payees/{payeeRef}/totals:
+    get:
+      summary: Read the settled totals the consumer keeps for a payee
+      parameters:
+        - {name: payeeRef, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: One entry per currency; empty if nothing has settled
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/PayeeTotal'}}
+  /api/v1/reconciliation-runs:
+    post:
+      summary: Compare all engine records with all simulator records
+      description: Stores the result and changes no payment. Can be repeated at any time.
+      responses:
+        '201':
+          description: The stored result
+          headers:
+            Location: {schema: {type: string}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/ReconciliationRunResponse'}}}
+    get:
+      summary: List the latest 20 runs without their findings
+      responses:
+        '200':
+          description: Newest first
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/ReconciliationRun'}}
+  /api/v1/reconciliation-runs/{id}:
+    get:
+      summary: Read a stored run with its findings
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: At most 1000 findings, discrepancies first; the counts are always complete
+          content: {application/json: {schema: {$ref: '#/components/schemas/ReconciliationRunResponse'}}}
+        '404': {$ref: '#/components/responses/Problem'}
+  /api/v1/operations/summary:
+    get:
+      summary: Counts by state, and payments that need a person
+      responses:
+        '200':
+          description: Current counts
+          content: {application/json: {schema: {$ref: '#/components/schemas/Summary'}}}
+components:
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+  responses:
+    Problem:
+      description: Problem details (RFC 9457)
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+  schemas:
+    Problem:
+      type: object
+      properties:
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        violations: {type: array, items: {type: string}, description: Only for invalid field values}
+    State:
+      type: string
+      enum: [RECEIVED, VALIDATED, ACCEPTED, PROCESSING, SETTLED, REJECTED, FAILED, RECONCILIATION_REQUIRED]
+    SubmitTransactionRequest:
+      type: object
+      additionalProperties: false
+      required: [payerRef, payeeRef, amountMinor, currency]
+      properties:
+        payerRef: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+        payeeRef: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+        amountMinor: {type: integer, format: int64, minimum: 1, description: Above 100000000 the payment is REJECTED}
+        currency: {type: string, pattern: '^[A-Z]{3}$', description: 'BRL, USD or EUR; others are REJECTED'}
+        reference: {type: string, maxLength: 140, nullable: true}
+    TransactionResponse:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        simulated: {type: boolean, enum: [true]}
+        simulationId: {type: string, format: uuid, nullable: true}
+        status: {$ref: '#/components/schemas/State'}
+        terminal: {type: boolean}
+        amountMinor: {type: integer, format: int64}
+        currency: {type: string}
+        payerRef: {type: string}
+        payeeRef: {type: string}
+        reference: {type: string, nullable: true}
+        outcomeReason: {type: string, nullable: true}
+        version: {type: integer}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        history:
+          type: array
+          nullable: true
+          description: Null when submitting and in lists
+          items: {$ref: '#/components/schemas/HistoryItem'}
+    HistoryItem:
+      type: object
+      properties:
+        sequenceNo: {type: integer}
+        fromState: {type: string, nullable: true}
+        toState: {$ref: '#/components/schemas/State'}
+        reason: {type: string}
+        actor: {type: string}
+        recordedAt: {type: string, format: date-time}
+    ReconciliationResponse:
+      type: object
+      properties:
+        action: {type: string, enum: [RESOLVED, MARKED_RECONCILIATION_REQUIRED, STILL_UNKNOWN, ALREADY_RESOLVED, NOT_ELIGIBLE]}
+        transaction: {$ref: '#/components/schemas/TransactionResponse'}
+    ReconciliationAttempt:
+      type: object
+      properties:
+        attemptNo: {type: integer}
+        action: {type: string, enum: [RESOLVED, MARKED_RECONCILIATION_REQUIRED, STILL_UNKNOWN]}
+        initiatedBy: {type: string, enum: [API, SWEEP]}
+        error: {type: string, nullable: true}
+        attemptedAt: {type: string, format: date-time}
+    EventDeliveryRecord:
+      type: object
+      properties:
+        eventId: {type: string, format: uuid}
+        transactionId: {type: string, format: uuid}
+        sequenceNo: {type: integer}
+        toState: {$ref: '#/components/schemas/State'}
+        type: {type: string}
+        schemaVersion: {type: integer}
+        status: {type: string, enum: [PENDING, DELIVERED, DEAD]}
+        attempts: {type: integer, description: Since the last replay}
+        replayCount: {type: integer}
+        lastError: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        nextAttemptAt: {type: string, format: date-time, description: Only meaningful while PENDING}
+        deliveredAt: {type: string, format: date-time, nullable: true}
+    TransactionView:
+      type: object
+      properties:
+        transactionId: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/State'}
+        lastSequence: {type: integer}
+        eventsProcessed: {type: integer}
+        duplicatesIgnored: {type: integer}
+    PayeeTotal:
+      type: object
+      properties:
+        currency: {type: string}
+        settledCount: {type: integer, format: int64}
+        settledAmountMinor: {type: integer}
+    ReconciliationRunResponse:
+      type: object
+      properties:
+        run: {$ref: '#/components/schemas/ReconciliationRun'}
+        findings: {type: array, items: {$ref: '#/components/schemas/Finding'}}
+    ReconciliationRun:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        snapshotAt: {type: string, format: date-time}
+        comparedCount: {type: integer, format: int64}
+        matchedCount: {type: integer, format: int64}
+        unresolvedCount: {type: integer, format: int64}
+        discrepancyCount: {type: integer, format: int64}
+        totals: {type: array, items: {$ref: '#/components/schemas/Total'}}
+    Total:
+      type: object
+      description: Settled payments of one currency on both sides
+      properties:
+        currency: {type: string}
+        engineCount: {type: integer, format: int64}
+        engineAmountMinor: {type: integer}
+        simulatorCount: {type: integer, format: int64}
+        simulatorAmountMinor: {type: integer}
+        balanced: {type: boolean}
+    Finding:
+      type: object
+      properties:
+        transactionId: {type: string, format: uuid}
+        finding:
+          type: string
+          enum: [MISSING_IN_ENGINE, MISSING_IN_SIMULATOR, STATUS_MISMATCH, IDENTIFIER_MISMATCH, CURRENCY_MISMATCH, AMOUNT_MISMATCH, UNRESOLVED]
+        engineStatus: {type: string, nullable: true}
+        simulatorOutcome: {type: string, nullable: true}
+        engineAmountMinor: {type: integer, format: int64, nullable: true}
+        simulatorAmountMinor: {type: integer, format: int64, nullable: true}
+        engineCurrency: {type: string, nullable: true}
+        simulatorCurrency: {type: string, nullable: true}
+    Summary:
+      type: object
+      properties:
+        transactions: {type: object, additionalProperties: {type: integer}, description: Count per state}
+        eventDeliveries: {type: object, additionalProperties: {type: integer}, description: Count per delivery status}
+        needsAttention:
+          type: array
+          description: Unknown outcomes that automatic reconciliation has given up on, at most 100
+          items: {$ref: '#/components/schemas/TransactionResponse'}

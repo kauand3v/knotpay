@@ -70,6 +70,14 @@ public final class TestDatabase {
         return instance;
     }
 
+    /** Another empty, bootstrapped database on the same server, for tests that must not share data. */
+    public static TestDatabase fresh() {
+        TestDatabase shared = get();
+        TestDatabase db = new TestDatabase(shared.adminUrl, shared.adminUser, shared.adminPassword, shared.source);
+        db.initialise();
+        return db;
+    }
+
     private static TestDatabase create() {
         String url = System.getenv("KNOTPAY_TEST_DB_URL");
         if (url != null && !url.isBlank()) {
@@ -132,6 +140,17 @@ public final class TestDatabase {
 
     public String source() {
         return source;
+    }
+
+    /** Simulates an outage of this database only: refuses new connections and ends the existing ones. */
+    public void setConnectionsAllowed(boolean allowed) throws SQLException {
+        try (Connection admin = DriverManager.getConnection(adminUrl, adminUser, adminPassword);
+             Statement st = admin.createStatement()) {
+            st.execute("ALTER DATABASE " + databaseName + " ALLOW_CONNECTIONS " + allowed);
+            if (!allowed) {
+                st.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '" + databaseName + "'");
+            }
+        }
     }
 
     public Connection connectAsMigrator() throws SQLException {

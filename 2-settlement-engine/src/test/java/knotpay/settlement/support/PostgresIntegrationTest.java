@@ -2,8 +2,15 @@ package knotpay.settlement.support;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import knotpay.settlement.domain.SubmitTransactionCommand;
 import knotpay.settlement.domain.TransactionStateMachine;
 import knotpay.settlement.persistence.StateHistoryEntry;
@@ -25,7 +32,10 @@ import org.springframework.test.context.DynamicPropertySource;
 @Tag("postgres")
 @SpringBootTest(properties = {
         "knotpay.reconciliation.sweep-enabled=false",
-        "knotpay.reconciliation.processing-stale-after=0s"})
+        "knotpay.reconciliation.processing-stale-after=0s",
+        "knotpay.reconciliation.retry-backoff=0s",
+        "knotpay.events.dispatch-enabled=false",
+        "knotpay.events.base-backoff=0s"})
 @Import(PostgresIntegrationTest.FaultConfig.class)
 public abstract class PostgresIntegrationTest {
 
@@ -61,6 +71,35 @@ public abstract class PostgresIntegrationTest {
 
     protected static SubmitTransactionCommand command(long amountMinor) {
         return new SubmitTransactionCommand("acct_payer_001", "acct_payee_002", amountMinor, "BRL", "synthetic fixture");
+    }
+
+    /** A payee no other test uses, so that totals can be compared exactly. */
+    protected static String newPayee() {
+        return "acct_" + UUID.randomUUID();
+    }
+
+    protected static SubmitTransactionCommand commandFor(String payee, long amountMinor) {
+        return new SubmitTransactionCommand("acct_payer_001", payee, amountMinor, "BRL", null);
+    }
+
+    /** Runs the task on all threads at the same moment and returns every result. */
+    protected static <T> List<T> concurrently(int threads, Callable<T> task) throws Exception {
+        try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<T>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return task.call();
+                }));
+            }
+            start.countDown();
+            List<T> results = new ArrayList<>();
+            for (Future<T> f : futures) {
+                results.add(f.get(30, TimeUnit.SECONDS));
+            }
+            return results;
+        }
     }
 
     protected int countTransactionsWithKey(String key) {

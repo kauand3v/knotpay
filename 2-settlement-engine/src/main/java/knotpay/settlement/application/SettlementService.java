@@ -3,7 +3,6 @@ package knotpay.settlement.application;
 import static knotpay.settlement.domain.TransactionState.ACCEPTED;
 import static knotpay.settlement.domain.TransactionState.FAILED;
 import static knotpay.settlement.domain.TransactionState.PROCESSING;
-import static knotpay.settlement.domain.TransactionState.RECEIVED;
 import static knotpay.settlement.domain.TransactionState.RECONCILIATION_REQUIRED;
 import static knotpay.settlement.domain.TransactionState.REJECTED;
 import static knotpay.settlement.domain.TransactionState.SETTLED;
@@ -17,10 +16,13 @@ import knotpay.settlement.domain.IdempotencyKey;
 import knotpay.settlement.domain.PolicyDecision;
 import knotpay.settlement.domain.RequestFingerprint;
 import knotpay.settlement.domain.SettlementPolicy;
+import knotpay.settlement.domain.StateChangedV1;
 import knotpay.settlement.domain.SubmitTransactionCommand;
 import knotpay.settlement.domain.TransactionState;
 import knotpay.settlement.domain.TransactionStateMachine;
-import knotpay.settlement.persistence.StateHistoryEntry;
+import knotpay.settlement.persistence.EventRepository;
+import knotpay.settlement.persistence.ReconciliationAttempt;
+import knotpay.settlement.persistence.ReconciliationAttemptRepository;
 import knotpay.settlement.persistence.TransactionRecord;
 import knotpay.settlement.persistence.TransactionRepository;
 import knotpay.settlement.simulation.SettlementInstruction;
@@ -46,8 +48,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  *   <li><b>Outcome</b> (one database transaction, row locked with {@code SELECT ... FOR UPDATE}):
  *       record SETTLED, FAILED or RECONCILIATION_REQUIRED, only if the row is still PROCESSING.</li>
  * </ol>
- * Every state change and its history entry are written in the same database transaction, and a
- * deferred database constraint rejects any commit in which they disagree.
+ * Every state change, its history entry and its outbox event are written in the same database
+ * transaction, and deferred database constraints reject any commit in which one is missing.
  */
 @Service
 public class SettlementService {
@@ -60,6 +62,8 @@ public class SettlementService {
     private static final Logger log = LoggerFactory.getLogger(SettlementService.class);
 
     private final TransactionRepository repository;
+    private final EventRepository events;
+    private final ReconciliationAttemptRepository attempts;
     private final SettlementSimulator simulator;
     private final FaultInjector faults;
     private final ReconciliationProperties reconciliation;
@@ -67,10 +71,13 @@ public class SettlementService {
     private final TransactionTemplate tx;
     private final TransactionTemplate snapshotRead;
 
-    public SettlementService(TransactionRepository repository, SettlementSimulator simulator,
+    public SettlementService(TransactionRepository repository, EventRepository events,
+                             ReconciliationAttemptRepository attempts, SettlementSimulator simulator,
                              FaultInjector faults, ReconciliationProperties reconciliation,
                              PlatformTransactionManager transactionManager) {
         this.repository = repository;
+        this.events = events;
+        this.attempts = attempts;
         this.simulator = simulator;
         this.faults = faults;
         this.reconciliation = reconciliation;
@@ -122,10 +129,10 @@ public class SettlementService {
             return new SubmissionResult(existing, true);
         }
         UUID id = inserted.get();
-        repository.appendHistory(id, 1, null, RECEIVED, "simulated submission received", ACTOR_API);
+        TransactionRecord t = load(id);
+        record(t, null, "simulated submission received", ACTOR_API);
         faults.at(FaultPoint.AFTER_RECEIVED);
 
-        TransactionRecord t = load(id);
         PolicyDecision decision = policy.evaluate(c);
         if (!decision.accepted()) {
             return new SubmissionResult(transition(t, REJECTED, null, decision.rejectionReason(), ACTOR_POLICY), false);
@@ -195,8 +202,13 @@ public class SettlementService {
      *       recorded; no record means RECONCILIATION_REQUIRED, never an assumed success or failure.</li>
      *   <li>Anything else is not eligible.</li>
      * </ul>
+     * Each attempt on an eligible transaction is stored in {@code reconciliation_attempt}.
      */
     public ReconciliationResult reconcile(UUID id) {
+        return reconcile(id, ReconciliationInitiator.API);
+    }
+
+    private ReconciliationResult reconcile(UUID id, ReconciliationInitiator initiator) {
         TransactionRecord t = load(id);
         if (t.status() == RECONCILIATION_REQUIRED) {
             SimulatorOutcome outcome;
@@ -205,13 +217,22 @@ public class SettlementService {
                 outcome = simulator.resolveOrVoid(instructionFor(t));
             } catch (RuntimeException e) {
                 log.warn("reconciliation of transaction {}: simulator unreachable ({})", id, e.getClass().getSimpleName());
-                return new ReconciliationResult(t, ReconciliationAction.STILL_UNKNOWN);
+                String error = e.getClass().getSimpleName();
+                return tx.execute(status -> {
+                    TransactionRecord current = lock(id);
+                    if (current.status() != RECONCILIATION_REQUIRED) {
+                        return new ReconciliationResult(current, ReconciliationAction.ALREADY_RESOLVED);
+                    }
+                    attempts.append(id, ReconciliationAction.STILL_UNKNOWN.name(), initiator.name(), error);
+                    return new ReconciliationResult(current, ReconciliationAction.STILL_UNKNOWN);
+                });
             }
             return tx.execute(status -> {
                 TransactionRecord current = lock(id);
                 if (current.status() != RECONCILIATION_REQUIRED) {
                     return new ReconciliationResult(current, ReconciliationAction.ALREADY_RESOLVED);
                 }
+                attempts.append(id, ReconciliationAction.RESOLVED.name(), initiator.name(), null);
                 return new ReconciliationResult(
                         applySimulatorOutcome(current, outcome, ACTOR_RECONCILER, " (confirmed by reconciliation)"),
                         ReconciliationAction.RESOLVED);
@@ -237,10 +258,12 @@ public class SettlementService {
                     return new ReconciliationResult(current, ReconciliationAction.ALREADY_RESOLVED);
                 }
                 if (found.isPresent()) {
+                    attempts.append(id, ReconciliationAction.RESOLVED.name(), initiator.name(), null);
                     return new ReconciliationResult(
                             applySimulatorOutcome(current, found.get(), ACTOR_RECONCILER, " (confirmed by reconciliation)"),
                             ReconciliationAction.RESOLVED);
                 }
+                attempts.append(id, ReconciliationAction.MARKED_RECONCILIATION_REQUIRED.name(), initiator.name(), null);
                 return new ReconciliationResult(
                         transition(current, RECONCILIATION_REQUIRED, null,
                                 "processing outcome unknown after timeout", ACTOR_RECONCILER),
@@ -251,13 +274,18 @@ public class SettlementService {
         return new ReconciliationResult(t, ReconciliationAction.NOT_ELIGIBLE);
     }
 
-    /** Reconciles one batch of candidates. A failure on one transaction does not stop the batch. */
+    /**
+     * Reconciles one batch of due candidates. A failure on one transaction does not stop the batch.
+     * Transactions whose earlier attempts failed wait for their backoff, so they cannot crowd out
+     * others, and are skipped once the automatic limit is reached.
+     */
     public List<ReconciliationResult> reconcilePending() {
         List<ReconciliationResult> results = new ArrayList<>();
         for (UUID id : repository.findReconciliationCandidates(
-                reconciliation.processingStaleAfter(), reconciliation.batchSize())) {
+                reconciliation.processingStaleAfter(), reconciliation.maxAutomaticAttempts(),
+                reconciliation.retryBackoff(), reconciliation.maxRetryBackoff(), reconciliation.batchSize())) {
             try {
-                results.add(reconcile(id));
+                results.add(reconcile(id, ReconciliationInitiator.SWEEP));
             } catch (RuntimeException e) {
                 log.error("reconciliation of transaction {} failed ({})", id, e.getClass().getSimpleName());
             }
@@ -271,6 +299,16 @@ public class SettlementService {
 
     public TransactionRecord get(UUID id) {
         return load(id);
+    }
+
+    public List<ReconciliationAttempt> reconciliationAttempts(UUID id) {
+        load(id);
+        return attempts.of(id);
+    }
+
+    /** Unknown outcomes that the sweep has given up on. */
+    public List<TransactionRecord> needingAttention(int limit) {
+        return repository.findNeedingAttention(reconciliation.maxAutomaticAttempts(), limit);
     }
 
     /**
@@ -297,8 +335,8 @@ public class SettlementService {
     }
 
     /**
-     * Applies one validated transition: domain check, compare-and-set update, history append. Must
-     * run inside a database transaction so the update and the history entry commit together.
+     * Applies one validated transition: domain check, compare-and-set update, history and event. Must
+     * run inside a database transaction so that all of them commit together.
      */
     private TransactionRecord transition(TransactionRecord current, TransactionState to, UUID newSimulationId,
                                          String reason, String actor) {
@@ -306,8 +344,16 @@ public class SettlementService {
         UUID simulationId = newSimulationId != null ? newSimulationId : current.simulationId();
         String outcomeReason = (to.isTerminal() || to == RECONCILIATION_REQUIRED) ? reason : null;
         repository.updateState(current, to, simulationId, outcomeReason);
-        repository.appendHistory(current.id(), current.version() + 1, current.status(), to, reason, actor);
-        return load(current.id());
+        TransactionRecord updated = load(current.id());
+        record(updated, current.status(), reason, actor);
+        return updated;
+    }
+
+    /** Appends the history entry and the outbox event for the state {@code t} has just entered. */
+    private void record(TransactionRecord t, TransactionState from, String reason, String actor) {
+        repository.appendHistory(t.id(), t.version(), from, t.status(), reason, actor);
+        events.append(new StateChangedV1(t.simulated(), t.id(), t.version(), from, t.status(), t.payeeRef(),
+                t.amountMinor(), t.currency()));
     }
 
     private SettlementInstruction instructionFor(TransactionRecord t) {

@@ -118,24 +118,50 @@ public class TransactionRepository {
                 HISTORY, transactionId);
     }
 
-    /** Ids of transactions awaiting reconciliation, or stuck in PROCESSING for longer than {@code staleAfter}. */
-    public List<UUID> findReconciliationCandidates(Duration staleAfter, int limit) {
+    /**
+     * Ids of transactions stuck in PROCESSING for longer than {@code staleAfter}, or awaiting
+     * reconciliation with fewer than {@code maxFailures} failed attempts and an elapsed backoff. The
+     * SQL delay is the same formula as {@code ExponentialBackoff}; a test compares the two.
+     */
+    public List<UUID> findReconciliationCandidates(Duration staleAfter, int maxFailures, Duration backoff,
+                                                   Duration maxBackoff, int limit) {
         return jdbc.query("""
-                        SELECT id FROM simulated_transaction
-                         WHERE status = 'RECONCILIATION_REQUIRED'
-                            OR (status = 'PROCESSING' AND updated_at <= now() - make_interval(secs => ?))
-                         ORDER BY updated_at
+                        SELECT t.id
+                          FROM simulated_transaction t
+                         CROSS JOIN LATERAL (
+                               SELECT count(*) AS failures, max(attempted_at) AS last_failure
+                                 FROM reconciliation_attempt a
+                                WHERE a.transaction_id = t.id AND a.action = 'STILL_UNKNOWN') f
+                         WHERE (t.status = 'PROCESSING' AND t.updated_at <= clock_timestamp() - make_interval(secs => ?))
+                            OR (t.status = 'RECONCILIATION_REQUIRED'
+                                AND f.failures < ?
+                                AND (f.failures = 0 OR clock_timestamp() >= f.last_failure
+                                     + make_interval(secs => least(? * power(2, least(f.failures, 40) - 1), ?))))
+                         ORDER BY t.updated_at
                          LIMIT ?""",
                 (rs, n) -> rs.getObject(1, UUID.class),
-                (double) staleAfter.toMillis() / 1000.0, limit);
+                EventRepository.seconds(staleAfter), maxFailures, EventRepository.seconds(backoff),
+                EventRepository.seconds(maxBackoff), limit);
+    }
+
+    /** Transactions with an unknown outcome whose automatic attempts are used up, oldest first. */
+    public List<TransactionRecord> findNeedingAttention(int maxFailures, int limit) {
+        return jdbc.query("SELECT " + COLUMNS + """
+                         FROM simulated_transaction t
+                        WHERE t.status = 'RECONCILIATION_REQUIRED'
+                          AND (SELECT count(*) FROM reconciliation_attempt a
+                                WHERE a.transaction_id = t.id AND a.action = 'STILL_UNKNOWN') >= ?
+                        ORDER BY t.updated_at
+                        LIMIT ?""",
+                TRANSACTION, maxFailures, limit);
     }
 
     /** True if the transaction has been in PROCESSING for at least {@code staleAfter} (database clock). */
     public boolean isProcessingStale(UUID id, Duration staleAfter) {
         Boolean stale = jdbc.queryForObject("""
-                        SELECT status = 'PROCESSING' AND updated_at <= now() - make_interval(secs => ?)
+                        SELECT status = 'PROCESSING' AND updated_at <= clock_timestamp() - make_interval(secs => ?)
                           FROM simulated_transaction WHERE id = ?""",
-                Boolean.class, (double) staleAfter.toMillis() / 1000.0, id);
+                Boolean.class, EventRepository.seconds(staleAfter), id);
         return Boolean.TRUE.equals(stale);
     }
 

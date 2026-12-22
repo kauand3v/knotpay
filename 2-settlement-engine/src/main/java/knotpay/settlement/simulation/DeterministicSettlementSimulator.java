@@ -35,7 +35,11 @@ public class DeterministicSettlementSimulator implements SettlementSimulator {
         }
         SimulatorOutcome wanted = scenario == SimulationScenario.DECLINE
                 ? SimulatorOutcome.DECLINED : SimulatorOutcome.SETTLED;
-        SimulatorOutcome recorded = recordIfAbsent(instruction, wanted,
+        SettlementInstruction booked = scenario == SimulationScenario.MISREPORTED_AMOUNT
+                ? new SettlementInstruction(instruction.simulationId(), instruction.transactionId(),
+                        instruction.amountMinor() + 1, instruction.currency())
+                : instruction;
+        SimulatorOutcome recorded = recordIfAbsent(booked, wanted,
                 scenario == SimulationScenario.DECLINE ? "simulated decline" : "simulated settlement");
         if (scenario == SimulationScenario.LOST_RESPONSE) {
             log.info("simulator: response lost for simulation {}", instruction.simulationId());
