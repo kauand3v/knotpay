@@ -31,6 +31,11 @@ for tool in docker curl jq; do
 done
 docker info >/dev/null 2>&1 || { echo "e2e: the Docker daemon is not reachable" >&2; exit 2; }
 
+# Exported variables win over --env-file, for example after `set -a; . ../.env`. Drop them, so that
+# this project always gets its own ports and passwords.
+unset POSTGRES_SUPERUSER POSTGRES_SUPERUSER_PASSWORD KNOTPAY_MIGRATOR_DB_PASSWORD KNOTPAY_APP_DB_PASSWORD \
+    KNOTPAY_DB_PORT KNOTPAY_HTTP_PORT KNOTPAY_RECONCILIATION_SWEEP_ENABLED KNOTPAY_EVENT_DISPATCH_ENABLED
+
 COMPOSE=(docker compose --env-file "$ENV_FILE" -p "$PROJECT" -f "$ROOT/docker-compose.yml")
 if [ -n "${KNOTPAY_E2E_OVERRIDE:-}" ]; then COMPOSE+=(-f "$KNOTPAY_E2E_OVERRIDE"); fi
 
