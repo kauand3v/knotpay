@@ -15,5 +15,9 @@ public enum FaultPoint {
     /** Inside the outcome transaction, after the outcome transition but before COMMIT. */
     BEFORE_OUTCOME_COMMIT,
     /** Just before reconciliation queries the simulator: a failure here means the simulator is unreachable. */
-    BEFORE_RECONCILIATION_LOOKUP
+    BEFORE_RECONCILIATION_LOOKUP,
+    /** Inside the consumer's transaction, after its effect is written but before COMMIT. */
+    BEFORE_CONSUMER_COMMIT,
+    /** After the consumer acknowledged an event, before the dispatcher records it: a crash here causes redelivery. */
+    BEFORE_DELIVERY_RECORDED
 }

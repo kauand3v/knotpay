@@ -1,5 +1,6 @@
 package knotpay.settlement;
 
+import knotpay.settlement.application.EventDeliveryProperties;
 import knotpay.settlement.application.ReconciliationProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -14,7 +15,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  */
 @SpringBootApplication
 @EnableScheduling
-@EnableConfigurationProperties(ReconciliationProperties.class)
+@EnableConfigurationProperties({ReconciliationProperties.class, EventDeliveryProperties.class})
 public class KnotPaySettlementApplication {
 
     public static void main(String[] args) {

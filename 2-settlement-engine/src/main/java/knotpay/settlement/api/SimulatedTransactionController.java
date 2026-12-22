@@ -9,6 +9,8 @@ import knotpay.settlement.application.SubmissionResult;
 import knotpay.settlement.application.TransactionWithHistory;
 import knotpay.settlement.domain.InvalidRequestException;
 import knotpay.settlement.domain.SubmitTransactionCommand;
+import knotpay.settlement.persistence.ReconciliationAttempt;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -27,10 +29,12 @@ import org.springframework.web.bind.annotation.RestController;
  *       was used with a different payload, 400 for malformed input.</li>
  *   <li>{@code GET /api/v1/simulated-transactions/{id}}: transaction with its full state history.</li>
  *   <li>{@code POST /api/v1/simulated-transactions/{id}/reconcile}: one reconciliation attempt.</li>
+ *   <li>{@code GET /api/v1/simulated-transactions/{id}/reconciliation-attempts}: all attempts so far.</li>
  * </ul>
  */
 @RestController
-@RequestMapping("/api/v1/simulated-transactions")
+// "produces" makes an unacceptable Accept header fail with 406 before anything is written.
+@RequestMapping(path = "/api/v1/simulated-transactions", produces = MediaType.APPLICATION_JSON_VALUE)
 public class SimulatedTransactionController {
 
     static final String IDEMPOTENCY_KEY = "Idempotency-Key";
@@ -67,6 +71,11 @@ public class SimulatedTransactionController {
         TransactionWithHistory view = service.getWithHistory(id);
         return new ReconciliationResponse(result.action().name(),
                 TransactionResponse.of(view.transaction(), view.history()));
+    }
+
+    @GetMapping("/{id}/reconciliation-attempts")
+    public List<ReconciliationAttempt> reconciliationAttempts(@PathVariable UUID id) {
+        return service.reconciliationAttempts(id);
     }
 
     private static SubmitTransactionCommand toCommand(SubmitTransactionRequest body) {
